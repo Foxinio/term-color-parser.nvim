@@ -298,3 +298,152 @@ vim.cmd("hi clear")
 vim.api.nvim_exec_autocmds("ColorScheme", {})
 _, spans = decode("\27[32mok\27[0m")
 assert_eq(hl(spans[1][4]).ctermfg, 2, "groups come back after a colorscheme change")
+
+-- follow(): incremental passes give the same result as one full colorize().
+local function snapshot(buf)
+  local result = { lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false), marks = {} }
+  for i, mark in ipairs(marks(buf)) do
+    local d = mark[4]
+    result.marks[i] = { mark[2], mark[3], d.end_row, d.end_col, d.hl_group or "", d.conceal or "" }
+  end
+  return result
+end
+
+local function assert_same(actual, expected, label)
+  if not vim.deep_equal(actual, expected) then
+    error(string.format("%s: expected %s, got %s", label, vim.inspect(expected), vim.inspect(actual)))
+  end
+end
+
+-- Append like Overseer does: replace the last line with `last .. chunk`.
+local function append(buf, chunk)
+  local new = vim.split(chunk, "\n", { plain = true })
+  new[1] = vim.api.nvim_buf_get_lines(buf, -2, -1, true)[1] .. new[1]
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, -2, -1, true, new)
+  vim.bo[buf].modifiable = false
+end
+
+local function full(content, strip)
+  local buf = new_buf(vim.split(content, "\n", { plain = true }))
+  ansi.colorize(buf, { strip = strip })
+  return snapshot(buf)
+end
+
+-- Number of lines `fn` reads from buffers.
+local function lines_read(fn)
+  local get_lines, total = vim.api.nvim_buf_get_lines, 0
+  vim.api.nvim_buf_get_lines = function(...)
+    local result = get_lines(...)
+    total = total + #result
+    return result
+  end
+  local success, err = pcall(fn)
+  vim.api.nvim_buf_get_lines = get_lines
+  assert(success, err)
+  return total
+end
+
+local chunks = {
+  "plain\n\27[31mre", -- splits a line
+  "d\27[0m \27[3", -- splits an escape sequence
+  "2mgreen\nstill green\n", -- carries a colour over lines
+  "",
+  "and \27[1mbold\n\n",
+  "both\27",
+  "[0m off\n\27[34mblue, no newline",
+}
+
+for _, strip in ipairs({ false, true }) do
+  local label = strip and "strip: " or "conceal: "
+  local buf, progress = new_buf({ "" }), {}
+  for _, chunk in ipairs(chunks) do
+    append(buf, chunk)
+    ansi.follow(buf, progress, { strip = strip })
+  end
+  if strip then
+    assert_eq(vim.api.nvim_buf_get_lines(buf, -2, -1, true)[1], "\27[34mblue, no newline", "strip leaves an incomplete line alone")
+  end
+  ansi.follow(buf, progress, { strip = strip, final = true })
+  assert_same(snapshot(buf), full(table.concat(chunks), strip), label .. "chunks match a full pass")
+  assert(vim.bo[buf].modifiable == false, label .. "modifiable is kept")
+
+  -- Output may go on after a final pass (task restarted with preserve_output).
+  append(buf, " more\27[0m\nnext")
+  ansi.follow(buf, progress, { strip = strip })
+  ansi.follow(buf, progress, { strip = strip, final = true })
+  local content = table.concat(chunks) .. " more\27[0m\nnext"
+  assert_same(snapshot(buf), full(content, strip), label .. "output after a final pass")
+
+  local read = lines_read(function()
+    ansi.follow(buf, progress, { strip = strip, final = true })
+  end)
+  assert(read <= 1, label .. "processed lines are not read again, got " .. read)
+  assert_same(snapshot(buf), full(content, strip), label .. "a pass without new output changes nothing")
+
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "\27[35mfewer", "lines" })
+  ansi.follow(buf, progress, { strip = strip, final = true })
+  assert_same(snapshot(buf), full("\27[35mfewer\nlines", strip), label .. "fewer lines start over")
+
+  local other = new_buf({ "other \27[33mbuffer", "x", "y" })
+  ansi.follow(other, progress, { strip = strip, final = true })
+  assert_same(snapshot(other), full("other \27[33mbuffer\nx\ny", strip), label .. "another buffer starts over")
+end
+
+local once = new_buf({ "\27[31mx" })
+local once_progress = {}
+ansi.follow(once, once_progress)
+local function conceal_autocmds()
+  return vim.api.nvim_get_autocmds({ group = "ansi-colorize-conceal", buffer = once })
+end
+local autocmd_id = conceal_autocmds()[1].id
+vim.wo.conceallevel = 0
+ansi.follow(once, once_progress)
+assert_eq(#conceal_autocmds(), 1, "one conceal autocmd per buffer")
+assert_eq(conceal_autocmds()[1].id, autocmd_id, "the conceal autocmd is not registered again")
+assert_eq(vim.wo.conceallevel, 2, "every pass sets the conceal options")
+
+-- The Overseer component coalesces events into one pass.
+local follow, passes = ansi.follow, {}
+ansi.follow = function(buf, progress, opts)
+  passes[#passes + 1] = opts.final
+  return follow(buf, progress, opts)
+end
+local function flush()
+  local done = false
+  vim.schedule(function() done = true end)
+  assert(vim.wait(1000, function() return done end), "scheduled passes run")
+  local result = passes
+  passes = {}
+  return result
+end
+local function component_task(mode, on)
+  local buf = new_buf({ "" })
+  local component = overseer_component.constructor({ mode = mode, on = on, preserve_ansi = false })
+  return component, { get_bufnr = function() return buf end }, buf
+end
+
+for _, mode in ipairs({ "conceal", "strip" }) do
+  local component, task, buf = component_task(mode, "output")
+  component:on_start(task)
+  append(buf, "\27[31mone\ntw")
+  component:on_output(task)
+  component:on_output(task)
+  assert_same(flush(), { false }, mode .. ": events in one turn cause one pass")
+  append(buf, "o")
+  component:on_output(task)
+  component:on_complete(task)
+  assert_same(flush(), { true }, mode .. ": a pending pass becomes final on completion")
+  assert_same(snapshot(buf), full("\27[31mone\ntwo", mode == "strip"), mode .. ": component output")
+
+  component, task, buf = component_task(mode, "complete")
+  component:on_start(task)
+  append(buf, "\27[31mone\ntwo")
+  component:on_output(task)
+  assert_same(flush(), {}, mode .. ": on = complete waits for completion")
+  component:on_complete(task)
+  assert_same(flush(), { true }, mode .. ": on = complete runs once")
+  assert_same(snapshot(buf), full("\27[31mone\ntwo", mode == "strip"), mode .. ": on = complete output")
+end
+ansi.follow = follow

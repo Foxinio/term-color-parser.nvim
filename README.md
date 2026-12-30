@@ -139,6 +139,10 @@ Use strip mode if you prefer permanent cleanup:
 { "ansi_colorize", mode = "strip", on = "complete" }
 ```
 
+With `on = "output"`, only output added since the last pass is parsed. Strip mode
+leaves an incomplete last line alone, escape codes included, until it is
+finished or the task completes.
+
 The `setup({ overseer = ... })` helper preserves ANSI in non-terminal output
 while keeping parsed output such as quickfix entries clean, then adds the
 component through Overseer's template hook. It only adds the component to tasks
