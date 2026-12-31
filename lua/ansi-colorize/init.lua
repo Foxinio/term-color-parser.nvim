@@ -302,13 +302,15 @@ local function enable_conceal(bufnr)
   for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
     set_conceal_options(win)
   end
-  vim.api.nvim_create_autocmd("BufWinEnter", {
-    group = conceal_group,
-    buffer = bufnr,
-    callback = function()
-      set_conceal_options(0)
-    end,
-  })
+  if #vim.api.nvim_get_autocmds({ group = conceal_group, buffer = bufnr }) == 0 then
+    vim.api.nvim_create_autocmd("BufWinEnter", {
+      group = conceal_group,
+      buffer = bufnr,
+      callback = function()
+        set_conceal_options(0)
+      end,
+    })
+  end
 end
 
 local function valid_buf(bufnr)
@@ -474,43 +476,36 @@ function M.clear(bufnr)
   end
 end
 
-function M.colorize(bufnr, opts)
-  bufnr = valid_buf(bufnr)
-  opts = opts or {}
-  local strip = opts.strip == true
-  if strip and vim.bo[bufnr].buftype == "terminal" then
+local function check_strip(bufnr)
+  if vim.bo[bufnr].buftype == "terminal" then
     error("ansi-colorize: strip mode cannot edit terminal buffers; use conceal mode")
   end
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local parsed = {}
-  local state = {}
+end
 
+-- Highlight `lines`, the buffer's text from `row` on, and advance `state` past
+-- them. Strip mode also replaces that text, and returns it without escapes.
+local function render(bufnr, row, lines, state, strip)
+  local parsed, clean_lines = {}, {}
   for i, line in ipairs(lines) do
     local clean, spans, escapes = parse_line(line, state)
-    parsed[i] = { clean = clean, spans = spans, escapes = escapes }
+    parsed[i] = { spans = spans, escapes = escapes }
+    clean_lines[i] = clean
   end
 
-  M.clear(bufnr)
-
-  if strip then
-    local clean_lines = {}
-    for i, item in ipairs(parsed) do
-      clean_lines[i] = item.clean
-    end
+  if strip and #lines > 0 then
     -- Task output buffers (e.g. Overseer's) are usually nomodifiable.
     local modifiable = vim.bo[bufnr].modifiable
     vim.bo[bufnr].modifiable = true
-    local ok, err = pcall(vim.api.nvim_buf_set_lines, bufnr, 0, -1, false, clean_lines)
+    local ok, err = pcall(vim.api.nvim_buf_set_lines, bufnr, row, row + #lines, false, clean_lines)
     vim.bo[bufnr].modifiable = modifiable
     if not ok then error(err) end
-  else
-    enable_conceal(bufnr)
   end
 
-  for line_nr, item in ipairs(parsed) do
-    for _, escape in ipairs(item.escapes) do
-      if not strip then
-        vim.api.nvim_buf_set_extmark(bufnr, ns, line_nr - 1, escape.start_col, {
+  for i, item in ipairs(parsed) do
+    local line_nr = row + i - 1
+    if not strip then
+      for _, escape in ipairs(item.escapes) do
+        vim.api.nvim_buf_set_extmark(bufnr, ns, line_nr, escape.start_col, {
           end_col = escape.end_col,
           conceal = "",
           priority = 200,
@@ -520,13 +515,75 @@ function M.colorize(bufnr, opts)
     for _, span in ipairs(item.spans) do
       local group = hl_group(span.state)
       if group then
-        vim.api.nvim_buf_set_extmark(bufnr, ns, line_nr - 1, strip and span.clean_start or span.source_start, {
+        vim.api.nvim_buf_set_extmark(bufnr, ns, line_nr, strip and span.clean_start or span.source_start, {
           end_col = strip and span.clean_end or span.source_end,
           hl_group = group,
           priority = 200,
         })
       end
     end
+  end
+  return clean_lines
+end
+
+function M.colorize(bufnr, opts)
+  bufnr = valid_buf(bufnr)
+  local strip = opts ~= nil and opts.strip == true
+  if strip then
+    check_strip(bufnr)
+  end
+  M.clear(bufnr)
+  if not strip then
+    enable_conceal(bufnr)
+  end
+  render(bufnr, 0, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), {}, strip)
+end
+
+---Like `colorize()`, for a buffer that only grows at its end: handle just the
+---text appended since the last call with the same `progress`. The last line may
+---be incomplete, so it is handled again by the next call; strip mode leaves it
+---alone until then, or until `opts.final`.
+---@param bufnr integer
+---@param progress table `{}` at first; filled in by this function
+---@param opts? {strip?: boolean, final?: boolean}
+function M.follow(bufnr, progress, opts)
+  bufnr = valid_buf(bufnr)
+  local strip = opts ~= nil and opts.strip == true
+  local final = opts ~= nil and opts.final == true
+  if strip then
+    check_strip(bufnr)
+  end
+
+  local count = vim.api.nvim_buf_line_count(bufnr)
+  if progress.bufnr ~= bufnr or count < progress.count then
+    progress.bufnr = bufnr
+    progress.row = 0 -- the first unprocessed row: the last line of the last call
+    progress.state = {} -- SGR state at the start of that row
+    progress.stripped = nil -- that row's text, if a final call stripped it
+  end
+  progress.count = count
+
+  if not strip then
+    enable_conceal(bufnr)
+  end
+  local row, last = progress.row, count - 1
+  local lines = vim.api.nvim_buf_get_lines(bufnr, row, -1, false)
+  local stripped = progress.stripped
+  if stripped and vim.startswith(lines[1], stripped.clean) then
+    -- Output went on after a final call: put the escapes back to parse them again.
+    lines[1] = stripped.raw .. lines[1]:sub(#stripped.clean + 1)
+  end
+  if last > row then
+    progress.stripped = nil
+  end
+  local last_line = table.remove(lines)
+
+  vim.api.nvim_buf_clear_namespace(bufnr, ns, row, -1)
+  render(bufnr, row, lines, progress.state, strip)
+  progress.row = last
+  if not strip or final then
+    local clean = render(bufnr, last, { last_line }, copy_state(progress.state), strip)
+    progress.stripped = strip and { raw = last_line, clean = clean[1] } or nil
   end
 end
 

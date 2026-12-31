@@ -1,23 +1,3 @@
-local function colorize_task(task, mode)
-  local bufnr = task:get_bufnr()
-  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
-    return
-  end
-
-  local ansi = require("ansi-colorize")
-  if mode == "strip" then
-    ansi.strip(bufnr)
-  else
-    ansi.colorize(bufnr)
-  end
-end
-
-local function schedule_colorize(task, mode)
-  vim.schedule(function()
-    colorize_task(task, mode)
-  end)
-end
-
 return {
   desc = "Colorize ANSI SGR escape sequences in Overseer output",
   params = {
@@ -45,17 +25,43 @@ return {
       require("ansi-colorize.overseer").preserve_overseer_ansi()
     end
 
+    local progress = {}
+    local pending, final = false, false
+
+    local function run(task)
+      local opts = { strip = params.mode == "strip", final = final }
+      pending, final = false, false
+      local bufnr = task:get_bufnr()
+      if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+        require("ansi-colorize").follow(bufnr, progress, opts)
+      end
+    end
+
+    -- At most one pass is pending; it handles all output that arrives before it runs.
+    local function schedule(task)
+      if not pending then
+        pending = true
+        vim.schedule(function()
+          run(task)
+        end)
+      end
+    end
+
     return {
       on_start = function(_, task)
-        schedule_colorize(task, params.mode)
+        final = false -- a pass left over from the previous run is not final for this one
+        if params.on == "output" then
+          schedule(task)
+        end
       end,
       on_output = function(_, task)
         if params.on == "output" then
-          schedule_colorize(task, params.mode)
+          schedule(task)
         end
       end,
       on_complete = function(_, task)
-        schedule_colorize(task, params.mode)
+        final = true
+        schedule(task)
       end,
     }
   end,
